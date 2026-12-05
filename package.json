@@ -1,0 +1,19 @@
+{
+  "name": "bay-device-clearing",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.16 <23"
+  },
+  "scripts": {
+    "build": "node node_modules/typescript/bin/tsc -p tsconfig.json",
+    "test": "npm run build && node --disable-warning=ExperimentalWarning --test dist/tests/*.test.js",
+    "start": "node --disable-warning=ExperimentalWarning dist/src/main.js",
+    "acceptance": "npm run build && node --disable-warning=ExperimentalWarning dist/tests/acceptance.js"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.30",
+    "typescript": "5.8.3"
+  }
+}
