@@ -1,4 +1,4 @@
-export const VERSION = 1;
+export const VERSION = 2;
 
 export const SCHEMA = `
 CREATE TABLE operators (
@@ -184,4 +184,26 @@ CREATE TABLE activity (
     facts_json TEXT NOT NULL CHECK(json_valid(facts_json))
 ) STRICT;
 CREATE INDEX activity_by_subject ON activity(subject,sequence);
+CREATE TABLE direction_suspensions (
+    id TEXT PRIMARY KEY,
+    origin TEXT NOT NULL REFERENCES operators(id),
+    host TEXT NOT NULL REFERENCES operators(id),
+    host_region TEXT NOT NULL CHECK(host_region IN ('GD','HK','MO')),
+    starts_at INTEGER NOT NULL,
+    resume_at INTEGER,
+    note TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    CHECK(origin!=host AND (resume_at IS NULL OR (resume_at>starts_at AND resume_at-starts_at<=30*86400000)))
+) STRICT;
+CREATE INDEX suspension_direction ON direction_suspensions(origin,host,host_region,starts_at);
+CREATE TABLE arrival_reports (
+    id TEXT PRIMARY KEY,
+    rental_id TEXT NOT NULL REFERENCES rentals(id),
+    station_id TEXT NOT NULL REFERENCES stations(id),
+    arrived_at INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(rental_id,station_id,arrived_at)
+) STRICT;
+CREATE INDEX arrival_rental ON arrival_reports(rental_id,arrived_at);
 `;

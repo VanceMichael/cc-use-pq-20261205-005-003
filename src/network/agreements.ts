@@ -3,6 +3,7 @@ import { conflict, invalid, missing } from "../shared/errors.js";
 import { currency, DAY, epoch, fields, id, integer, region } from "../shared/values.js";
 import type { Currency, Region } from "../shared/values.js";
 import type { FleetCatalog, Station } from "./catalog.js";
+import type { SuspensionOffice } from "./suspensions.js";
 
 export interface Agreement {
   id: string;
@@ -75,7 +76,11 @@ const AGREEMENT_FIELDS = `id,origin,host,host_region AS hostRegion,effective_at 
 const RATE_FIELDS = `id,source AS "from",target AS "to",starts_at AS startsAt,ends_at AS endsAt,numerator,denominator`;
 
 export class RoamingRules {
-  constructor(private readonly db: DatabaseSync, private readonly fleet: FleetCatalog) {}
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly fleet: FleetCatalog,
+    private readonly suspensions: SuspensionOffice,
+  ) {}
 
   addAgreement(input: Agreement): Agreement {
     this.fleet.getOperator(input.origin);
@@ -97,9 +102,11 @@ export class RoamingRules {
   }
 
   promisesAtBorrow(origin: string, at: number): Agreement[] {
-    return this.db.prepare(`SELECT ${AGREEMENT_FIELDS} FROM agreements
+    const rows = this.db.prepare(`SELECT ${AGREEMENT_FIELDS} FROM agreements
       WHERE origin=? AND effective_at<=? AND ends_at>? ORDER BY host,host_region,id`)
       .all(origin, at, at) as unknown as Agreement[];
+    const suspended = this.suspensions.suspendedDirectionsAt(origin, at);
+    return rows.filter(row => !suspended.has(`${row.host}\u0000${row.hostRegion}`));
   }
 
   canReturn(promises: Agreement[], origin: string, station: Station, at: number): Agreement | null {
@@ -116,6 +123,12 @@ export class RoamingRules {
     if (at >= promised.honorUntil) {
       conflict("route_honor_ended", "借用凭证的跨区接收窗口已结束");
     }
+    const suspension = this.suspensions.covering(origin, station.operatorId, station.region, at);
+    if (suspension) {
+      conflict("direction_suspended", "该接收方向处于暂停窗口，请登记到场并选择替代接收点", {
+        suspensionId: suspension.id, startsAt: suspension.startsAt, resumeAt: suspension.resumeAt,
+      });
+    }
     return promised;
   }
 
@@ -129,6 +142,10 @@ export class RoamingRules {
       const agreement = promises.find(item => item.host === station.operatorId &&
         item.hostRegion === station.region && at < item.honorUntil);
       if (station.operatorId !== origin && !agreement) {
+        continue;
+      }
+      if (station.operatorId !== origin &&
+        this.suspensions.covering(origin, station.operatorId, station.region, at)) {
         continue;
       }
       const free = this.fleet.inventory(station.id).free;

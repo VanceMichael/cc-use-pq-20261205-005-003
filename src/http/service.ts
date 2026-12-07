@@ -2,9 +2,10 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { FleetCatalog, deviceInput, inspectionInput, modeInput, operatorInput, stationInput } from "../network/catalog.js";
 import { RoamingRules, agreementInput, rateInput } from "../network/agreements.js";
+import { SuspensionOffice, suspensionInput, suspensionResumeInput } from "../network/suspensions.js";
 import { Billing, tariffInput } from "../finance/charges.js";
 import { ClearingDesk, acknowledgeInput, closeInput } from "../finance/clearing.js";
-import { RentalDesk, borrowInput, paymentInput, returnInput } from "../rentals/lifecycle.js";
+import { RentalDesk, arrivalInput, borrowInput, paymentInput, returnInput } from "../rentals/lifecycle.js";
 import { ClaimsOffice, openClaimInput, resolveClaimInput } from "../operations/claims.js";
 import { TransferOffice, cancelTransferInput, handoverInput, receiveTransferInput, requestTransferInput } from "../operations/transfers.js";
 import { OperationReports } from "../operations/reports.js";
@@ -12,7 +13,7 @@ import { Reconciliation } from "../operations/reconcile.js";
 import { Store } from "../storage/store.js";
 import type { Action } from "../storage/store.js";
 import { MAX_EPOCH, fields, id, optionalId } from "../shared/values.js";
-import { missing, ServiceError } from "../shared/errors.js";
+import { forbidden, missing, ServiceError } from "../shared/errors.js";
 import { authenticateWith, configPrincipals, principalKey, requireCustomer, requireOrigin, requireScope, requireStation } from "./principals.js";
 import type { Principal } from "./principals.js";
 import { jsonBody, pageLimit, queryInteger, queryTime, send, sendError } from "./transport.js";
@@ -43,9 +44,10 @@ export function createService(options: Options) {
   const store = new Store(options.database);
   const clock = options.clock ?? Date.now;
   const fleet = new FleetCatalog(store.db);
-  const routes = new RoamingRules(store.db, fleet);
+  const suspensions = new SuspensionOffice(store.db, fleet);
+  const routes = new RoamingRules(store.db, fleet, suspensions);
   const billing = new Billing(store.db, fleet);
-  const rentals = new RentalDesk(store.db, fleet, routes, billing);
+  const rentals = new RentalDesk(store.db, fleet, routes, billing, suspensions);
   const clearing = new ClearingDesk(store.db, fleet, routes);
   const claims = new ClaimsOffice(store.db, rentals, billing);
   const transfers = new TransferOffice(store.db, fleet);
@@ -88,6 +90,30 @@ export function createService(options: Options) {
       requireScope(actor, "network");
       const rule = routes.addAgreement(agreementInput(body));
       return action(rule.id, rule, { origin: rule.origin, host: rule.host, effectiveAt: rule.effectiveAt, honorUntil: rule.honorUntil });
+    },
+    "/v1/direction-suspensions": (body, actor) => {
+      requireScope(actor, "network");
+      const input = suspensionInput(body);
+      const suspension = suspensions.open(input, clock());
+      return action(suspension.id, suspension, {
+        origin: suspension.origin, host: suspension.host, startsAt: suspension.startsAt, resumeAt: suspension.resumeAt,
+      });
+    },
+    "/v1/resume-suspension": (body, actor) => {
+      requireScope(actor, "network");
+      const input = suspensionResumeInput(body);
+      const suspension = suspensions.resume(input);
+      return action(suspension.id, suspension, {
+        origin: suspension.origin, host: suspension.host, startsAt: suspension.startsAt, resumeAt: suspension.resumeAt,
+      });
+    },
+    "/v1/arrivals": (body, actor) => {
+      const input = arrivalInput(body);
+      requireStation(actor, input.stationId);
+      const arrival = rentals.recordArrival(input, clock());
+      return action(input.rentalId, arrival, {
+        arrivalId: arrival.id, station: arrival.stationId, arrivedAt: arrival.arrivedAt, suspension: arrival.suspensionId,
+      });
     },
     "/v1/rates": (body, actor) => {
       requireScope(actor, "finance");
@@ -224,6 +250,7 @@ export function createService(options: Options) {
       return {
         rental,
         receipt,
+        arrivals: rentals.listArrivals(key),
         billing: receipt ? billing.customerStatement(key) : null,
         claims: receipt ? claims.forRental(key) : [],
       };
@@ -265,6 +292,15 @@ export function createService(options: Options) {
     "/v1/audit": (_query, actor) => {
       requireScope(actor, "finance", "network");
       return reconciliation.audit();
+    },
+    "/v1/suspensions": (query, actor) => {
+      requireScope(actor, "network", "origin", "finance");
+      const originRaw = query.get("originId");
+      const originId = originRaw === null ? null : id(originRaw, "出借方");
+      if (actor.scope === "origin" && (originId === null || actor.id !== originId)) {
+        forbidden("只能查询本运营方的方向暂停");
+      }
+      return { at: queryTime(query), results: suspensions.list(originId, queryTime(query)) };
     },
     "/v1/activity": (query, actor) => {
       requireScope(actor, "network");

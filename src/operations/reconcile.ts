@@ -2,6 +2,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { ServiceError } from "../shared/errors.js";
 import { safeAdd } from "../shared/values.js";
 import type { Accrual, Statement } from "../finance/clearing.js";
+import type { InvoiceSnapshot, WaiverSnapshot } from "../finance/charges.js";
+import { calculateCharge } from "../finance/charges.js";
 
 interface Finding {
   category: string;
@@ -55,6 +57,58 @@ export class Reconciliation {
     }));
   }
 
+  private invoiceFindings(): Finding[] {
+    const findings: Finding[] = [];
+    const rows = this.db.prepare(`SELECT i.rental_id AS rentalId,i.charge_json AS chargeJson,
+        r.tariff_json AS tariffJson,r.started_at AS startedAt,t.received_at AS receivedAt
+      FROM invoices i JOIN rentals r ON r.id=i.rental_id JOIN returns t ON t.rental_id=i.rental_id
+      ORDER BY i.rental_id`).all() as unknown as Array<{
+      rentalId: string; chargeJson: string; tariffJson: string; startedAt: number; receivedAt: number;
+    }>;
+    for (const row of rows) {
+      const snapshot = JSON.parse(row.chargeJson) as InvoiceSnapshot;
+      if (!("original" in snapshot) || !("adjusted" in snapshot)) {
+        continue;
+      }
+      const tariff = JSON.parse(row.tariffJson);
+      const original = calculateCharge(tariff, row.startedAt, row.receivedAt);
+      if (original.fee !== snapshot.original.fee) {
+        findings.push({
+          category: "invoice_original",
+          subject: row.rentalId,
+          evidence: { stored: snapshot.original.fee, recomputed: original.fee },
+        });
+      }
+      const waiver: WaiverSnapshot | null = snapshot.waiver;
+      if (waiver) {
+        const billedMs = waiver.billedSegments.reduce((sum, item) => sum + item.durationMs, 0);
+        const adjusted = calculateCharge(tariff, row.startedAt, row.startedAt + billedMs);
+        const recomputedWaived = original.fee - adjusted.fee;
+        if (adjusted.fee !== snapshot.adjusted.fee ||
+          recomputedWaived !== waiver.waivedFee ||
+          waiver.waivedMs !== Math.max(0, waiver.effectiveEnd - waiver.arrivedAt)) {
+          findings.push({
+            category: "invoice_waiver",
+            subject: row.rentalId,
+            evidence: {
+              storedFee: snapshot.adjusted.fee,
+              recomputedFee: adjusted.fee,
+              storedWaived: waiver.waivedFee,
+              recomputedWaived,
+            },
+          });
+        }
+      } else if (snapshot.adjusted.fee !== original.fee) {
+        findings.push({
+          category: "invoice_waiver",
+          subject: row.rentalId,
+          evidence: { storedFee: snapshot.adjusted.fee, recomputedFee: original.fee },
+        });
+      }
+    }
+    return findings;
+  }
+
   checkStatement(statement: Statement & { entries: Accrual[] }) {
     const issues: Finding[] = [];
     let computed = 0;
@@ -104,7 +158,7 @@ export class Reconciliation {
   }
 
   audit() {
-    const issues = [...this.deviceFindings(), ...this.refundFindings(), ...this.clearingFindings()];
+    const issues = [...this.deviceFindings(), ...this.refundFindings(), ...this.invoiceFindings(), ...this.clearingFindings()];
     return {
       ...this.counts(),
       valid: issues.length === 0,

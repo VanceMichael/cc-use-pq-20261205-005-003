@@ -17,6 +17,7 @@ const ROLES = [
   ["finance", "finance"],
   ["origin", "alpha"],
   ["origin", "beta"],
+  ["origin", "gamma"],
   ["station", "gd-main"],
   ["station", "gd-spare"],
   ["station", "hk-main"],
@@ -131,6 +132,11 @@ export async function register(h: Harness, options: { rate?: boolean; devices?: 
     effectiveAt: START - 2 * MINUTE, endsAt: START + 50 * MINUTE,
     honorUntil: START + 2 * DAY, hostFee: 151,
   });
+  await h.ok("/v1/agreements", "network", {
+    id: "mo-standard", origin: "alpha", host: "gamma", hostRegion: "MO",
+    effectiveAt: START - 2 * MINUTE, endsAt: START + 50 * MINUTE,
+    honorUntil: START + 2 * DAY, hostFee: 120,
+  });
   await h.ok("/v1/tariffs", "alpha", {
     id: "initial-tariff", operatorId: "alpha", startsAt: DAY_START, endsAt: START + 2 * MINUTE,
     graceMinutes: 5, stepMinutes: 30, stepFee: 300, dailyCap: 1000, totalCap: 1800,
@@ -164,4 +170,22 @@ export function dock(overrides: Record<string, unknown> = {}) {
 
 export function closeDay(overrides: Record<string, unknown> = {}) {
   return { id: "clear-1", originId: "alpha", hostId: "beta", periodStart: DAY_START, at: START + DAY, ...overrides };
+}
+
+export function suspend(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "sus-1", origin: "alpha", host: "beta", hostRegion: "HK",
+    startsAt: START + 20 * MINUTE, note: "海站跨区归还暂停三小时", ...overrides,
+  };
+}
+
+export function resume(overrides: Record<string, unknown> = {}) {
+  return { id: "sus-1", resumeAt: START + 200 * MINUTE, note: "海站恢复接收", ...overrides };
+}
+
+export function arrival(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "arrive-1", rentalId: "loan-1", stationId: "hk-main",
+    arrivedAt: START + 30 * MINUTE, note: "到场被拒收，需要替代归还点", ...overrides,
+  };
 }

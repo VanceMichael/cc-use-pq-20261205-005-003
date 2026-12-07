@@ -34,9 +34,38 @@ export interface Charge {
   ceilingApplied: boolean;
 }
 
+export interface WaiverSegment {
+  start: number;
+  end: number;
+  durationMs: number;
+}
+
+export interface WaiverSnapshot {
+  reason: string;
+  arrivalReportId: string;
+  suspensionId: string;
+  rejectedStationId: string;
+  arrivedAt: number;
+  resumedAt: number | null;
+  effectiveEnd: number;
+  billedSegments: WaiverSegment[];
+  waivedSegment: WaiverSegment;
+  waivedMs: number;
+  originalFee: number;
+  waivedFee: number;
+}
+
+export interface InvoiceSnapshot {
+  original: Charge;
+  adjusted: Charge;
+  waiver: WaiverSnapshot | null;
+}
+
 export interface Invoice {
   rentalId: string;
   charge: Charge;
+  originalCharge: Charge;
+  waiver: WaiverSnapshot | null;
   receipt: string | null;
   collected: number;
   collectedAt: number | null;
@@ -130,6 +159,22 @@ grace_minutes AS graceMinutes,step_minutes AS stepMinutes,step_fee AS stepFee,da
 const INVOICE_FIELDS = `rental_id AS rentalId,charge_json AS chargeJson,receipt,collected,collected_at AS collectedAt,refunded,
   changed_at AS lastChangeAt`;
 
+export interface WaiverBasis {
+  reason: string;
+  arrivalReportId: string;
+  suspensionId: string;
+  rejectedStationId: string;
+  arrivedAt: number;
+  resumedAt: number | null;
+}
+
+function segment(start: number, end: number): WaiverSegment | null {
+  if (end <= start) {
+    return null;
+  }
+  return { start, end, durationMs: end - start };
+}
+
 export class Billing {
   constructor(private readonly db: DatabaseSync, private readonly fleet: FleetCatalog) {}
 
@@ -155,10 +200,42 @@ export class Billing {
     return row as unknown as Tariff ?? missing("可用计费版本");
   }
 
-  createInvoice(rentalId: string, term: Tariff, startedAt: number, returnedAt: number): Invoice {
-    const charge = calculateCharge(term, startedAt, returnedAt);
+  createInvoice(
+    rentalId: string,
+    term: Tariff,
+    startedAt: number,
+    returnedAt: number,
+    basis?: WaiverBasis,
+  ): Invoice {
+    const original = calculateCharge(term, startedAt, returnedAt);
+    let adjusted = original;
+    let waiver: WaiverSnapshot | null = null;
+    if (basis) {
+      const effectiveEnd = basis.resumedAt === null ? returnedAt : Math.min(basis.resumedAt, returnedAt);
+      const waivedWindow = segment(basis.arrivedAt, effectiveEnd);
+      const billedBefore = segment(startedAt, basis.arrivedAt);
+      const billedAfter = segment(effectiveEnd, returnedAt);
+      const billedSegments = [billedBefore, billedAfter].filter((item): item is WaiverSegment => item !== null);
+      const billedMs = billedSegments.reduce((sum, item) => sum + item.durationMs, 0);
+      adjusted = calculateCharge(term, startedAt, startedAt + billedMs);
+      waiver = {
+        reason: basis.reason,
+        arrivalReportId: basis.arrivalReportId,
+        suspensionId: basis.suspensionId,
+        rejectedStationId: basis.rejectedStationId,
+        arrivedAt: basis.arrivedAt,
+        resumedAt: basis.resumedAt,
+        effectiveEnd,
+        billedSegments,
+        waivedSegment: waivedWindow ?? { start: basis.arrivedAt, end: effectiveEnd, durationMs: 0 },
+        waivedMs: waivedWindow?.durationMs ?? 0,
+        originalFee: original.fee,
+        waivedFee: original.fee - adjusted.fee,
+      };
+    }
+    const snapshot: InvoiceSnapshot = { original, adjusted, waiver };
     this.db.prepare(`INSERT INTO invoices(rental_id,charge_json,collected,refunded,changed_at)
-      VALUES(?,?,0,0,?)`).run(rentalId, JSON.stringify(charge), returnedAt);
+      VALUES(?,?,0,0,?)`).run(rentalId, JSON.stringify(snapshot), returnedAt);
     return this.getInvoice(rentalId);
   }
 
@@ -167,8 +244,17 @@ export class Billing {
     if (!record) {
       missing("归还账单");
     }
-    const { chargeJson, ...row } = record;
-    return { ...row, charge: JSON.parse(String(chargeJson)) } as unknown as Invoice;
+    const { chargeJson, ...row } = record as { chargeJson: string } & Record<string, unknown>;
+    const parsed = JSON.parse(chargeJson) as InvoiceSnapshot | Charge;
+    const snapshot = "original" in parsed && "adjusted" in parsed
+      ? parsed
+      : { original: parsed as Charge, adjusted: parsed as Charge, waiver: null };
+    return {
+      ...row,
+      charge: snapshot.adjusted,
+      originalCharge: snapshot.original,
+      waiver: snapshot.waiver,
+    } as unknown as Invoice;
   }
 
   collect(rentalId: string, receipt: string, amount: number, at: number): Invoice {
